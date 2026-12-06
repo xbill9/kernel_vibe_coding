@@ -18,6 +18,40 @@ Older copies on the stick: `qcdx7180` 27.20.0800 (2021-07-07; zap `871fc5df934ad
 
 Proprietary: kept in `galaxy-book-go/firmware-local/` (git-ignored) and `/root/gbgo-fw-staging/` on the laptop, never in this repo.
 
+## Reading the DriverStore from Linux
+
+Seen on one unit (Ugcyc's NP340XLA-KA1CA), Windows on the internal UFS (4096-byte sectors), last run 2026-12-06. **Untested on mainline 7.4-rc.**
+
+Windows keeps most of the DriverStore "system compressed" (WOF, XPRESS8K here): 723 of the 811 files in the SoC and Samsung folders, 1513 of the 2018 in the whole `FileRepository`. What Linux made of those files:
+
+| Reader | Compressed files |
+|---|---|
+| `ntfs3`, velvet's 6.12.42 | **wrong data without an error** after the first 8 KiB (stale disk blocks, zeros), sometimes an I/O error. Sizes are right, so a copy looks fine |
+| `ntfs`, Debian's 7.3.4+deb13 (`CONFIG_NTFS_FS_WOF_COMPRESSION` not set; no `ntfs3` in that kernel) | `Operation not supported` on all 1513 |
+| ntfs-3g 2022.10.3, Debian 13 (no system-compression plugin) | broken symlinks: `unsupported reparse tag 0x80000017` |
+
+So a `cp -a` of the DriverStore can give `.mbn` and `.sys` files with the right names and sizes and the wrong content. The five files in the table above are not affected: this unit's Windows partition gives the same five hashes, and the older `qcwlan7180` ones (`360a134e9a954895…`, `26bc1c6a2e46f398…`).
+
+[scripts/gbgo-winfw-extract.py](scripts/gbgo-winfw-extract.py) takes only names, sizes and mtimes from the kernel. It reads every file with `ntfscat` from the unmounted partition, and for a compressed file decompresses the `WofCompressedData` stream with libwim (`ntfs-3g`, `libwim15t64`). Nothing is written to the Windows partition.
+
+```
+# gbgo-winfw-extract.py --force /dev/disk/by-partuuid/<partuuid> /root/gbgo-fw
+copied 811 files: decompressed XPRESS8K 723, plain file 88
+PE checksums verified: 187 ok, 0 wrong
+.mbn/.elf files with a valid ELF header: 29
+the ntfs driver of kernel 7.3.4+deb13-arm64 on the 723 compressed files: 0 right, 0 wrong data, 723 unreadable
+failures: 0
+RESULT: OK -> /root/gbgo-fw
+```
+
+- Checks: the checksum in the PE header of each `.sys`/`.dll`/`.exe` that has one, an ELF header on each `.mbn`/`.elf`, and the same hash through the kernel and through `ntfscat` for each plain file. One failure and nothing reaches the output directory.
+- The last line but two is the kernel's score on the compressed files: a quick test of any kernel.
+- `SHA256SUMS.firmware` in the output lists the `.mbn`/`.elf` files, to compare with the table above.
+- `--all` takes the whole `FileRepository` (569 driver folders, 831 MB, 628 PE checksums, 104 s here) instead of the `qc*7180*`, `*sc7180*` and `*galaxy*book*` folders (44 s).
+- `--force` is needed when the partition is marked for a disk check: after an unclean Windows shutdown, and after `ntfsresize`, which sets the mark on purpose. That was the case here (resized, Windows not started since).
+- The result on 7.3.4 is byte for byte what the first version of the script gave under 6.12.42.
+- **Untested:** the other WOF algorithms (XPRESS4K, XPRESS16K, LZX; only XPRESS8K occurs here), files over 4 GiB, a hibernated Windows, a partition on a 512-byte-sector disk.
+
 ## What the GPU needs
 
 Kernel 6.12's `msm` uses `a630_sqe.fw` + `a630_gmu.bin` for the Adreno 618 (both in `firmware-qcom-soc`) and the zap shader from the DTB. **There is no `a618_gmu.bin`**; the 2026-10-11 audit guessed wrong. With the zap shader: `/sys/class/devfreq/5000000.gpu` exists (`simple_ondemand`, 180 MHz idle), no `gpu hw init failed`, and gnome-shell maps `libgallium` instead of software rendering.

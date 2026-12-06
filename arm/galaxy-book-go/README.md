@@ -28,7 +28,7 @@ Order of attack:
 1. **If the factory install or recovery partition is still on the UFS:** reach the internal WinRE (F10 → Windows Boot Manager, or three interrupted boots). It is built from the factory image, so it should have the input drivers. Then use Reset this PC → Remove everything, which is a local reinstall from the recovery image.
 2. **If it has been wiped or is unusable:** harvest the drivers with Linux.
    - Boot a velvet-os stick through a USB-C hub; a USB keyboard works there.
-   - Mount the Windows partition **read-only** and copy `Windows/System32/DriverStore/FileRepository` plus the recovery partition to another stick.
+   - Mount the Windows partition **read-only** and copy `Windows/System32/DriverStore/FileRepository` plus the recovery partition to another stick. Do not trust a plain `cp` of the DriverStore: most of it is "system compressed", and some kernels return wrong data for such files or cannot read them. `scripts/gbgo-winfw-extract.py --all` reads them without the kernel and checks the result ([FIRMWARE.md](FIRMWARE.md#reading-the-driverstore-from-linux)).
    - On another PC, put the drivers in `$WinPEDriver$\` at the installer's root (setup loads them automatically) and/or `dism /add-driver` them into `boot.wim` index 2 and `install.wim`.
    - Add an `autounattend.xml` so setup needs no input at all.
 3. Third-party "pre-injected" ISOs only as a last resort, from a source whose hashes you can check.
