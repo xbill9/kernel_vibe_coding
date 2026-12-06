@@ -16,10 +16,27 @@
 #   stop when the gauge reports FULLY_CHARGED (0x20) or a temperature
 #   outside 0..45 C
 # If this script dies, the charger's watchdog stops charging within 175 s.
+#
+# Input current limit (IIN_HOST, 0x3f): after a boot without an adapter the
+# firmware leaves it at 0x0900 = 500 mA and nothing raises it when a charger
+# is plugged in later, so the battery gets about 0.3 A whatever ChargeCurrent
+# says (ChargerStatus 0x8c00: in input-current regulation). Each pass sets it
+# from the USB PD contract of the port that has one (S2MM005 at 0x33 on
+# i2c@a84000 and i2c@888000, state 21 = PE_SNK_Ready, a fixed PDO of 5..15 V):
+#   min(current in our request, current the PDO offers, IIN_CAP_MA,
+#       IIN_CAP_MW / contract voltage), rounded down to 50 mA
+# With an adapter but no contract it is left alone; with no adapter it goes
+# back to 500 mA, so the next charger starts low.
 set -e
 CAP_MA=${GBGO_CHARGE_CAP_MA:-2048}
 VMAX_MV=8760
-G=0x0b; C=0x09
+# Ceilings for the input current limit. The values Windows uses are unknown:
+# 2000 mA is the current the laptop's own sink PDOs ask for, 25 W the rating
+# of the charger Samsung ships with it.
+IIN_CAP_MA=${GBGO_IIN_CAP_MA:-2000}
+IIN_CAP_MW=${GBGO_IIN_CAP_MW:-25000}
+IIN_IDLE=0x0900   # 500 mA: bits 14:8 are 50 mA steps, plus 50 mA
+G=0x0b; C=0x09; PD=0x33
 
 bus() {
   for d in /sys/bus/i2c/devices/i2c-*; do
@@ -33,23 +50,71 @@ wr() { i2cset -f -y "$B" "$C" "$1" "$2" w; }
 
 stop() { wr 0x14 0x0000; }
 
+# the buses of the two USB-C ports' PD controllers
+pdbuses() {
+  for d in /sys/bus/i2c/devices/i2c-*; do
+    case $(readlink -f "$d") in */a84000.i2c/*|*/888000.i2c/*) echo "${d##*-}";; esac
+  done
+}
+# pdrd <bus> <reg hi> <reg lo> <count>: read bytes from an S2MM005 register
+# (one retry: the chip now and then does not answer the first time)
+pdrd() {
+  i2ctransfer -f -y "$1" "w2@$PD" "$2" "$3" "r$4" 2>/dev/null ||
+    i2ctransfer -f -y "$1" "w2@$PD" "$2" "$3" "r$4" 2>/dev/null
+}
+# u32 <index> <byte>...: little-endian 32-bit word <index> of a byte list
+u32() { n=$1; shift; shift $(( n * 4 )); echo $(( $1 | ($2 << 8) | ($3 << 16) | ($4 << 24) )); }
+# pd_limit: print "<mA> <mV>" for the port with a PD contract, nothing otherwise
+pd_limit() {
+  for b in $(pdbuses); do
+    s=$(pdrd "$b" 0x00 0x20 4) || continue        # PD state, byte 0
+    set -- $s; [ $# -eq 4 ] && [ $(( $1 )) -eq 21 ] || continue
+    src=$(pdrd "$b" 0x02 0x60 32) || continue     # header, then the source PDOs
+    rdo=$(pdrd "$b" 0x02 0x44 4) || continue      # our request
+    set -- $src; [ $# -eq 32 ] || continue
+    set -- $rdo; [ $# -eq 4 ] || continue
+    r=$(u32 0 $rdo); pos=$(( (r >> 28) & 7 )); [ "$pos" -ge 1 ] || continue
+    p=$(u32 "$pos" $src); [ $(( (p >> 30) & 3 )) -eq 0 ] || continue   # fixed PDO
+    mv=$(( ((p >> 10) & 1023) * 50 )); [ "$mv" -ge 5000 ] && [ "$mv" -le 15000 ] || continue
+    ma=$(( ((r >> 10) & 1023) * 10 ))             # operating current we asked for
+    o=$(( (p & 1023) * 10 )); [ "$ma" -gt "$o" ] && ma=$o
+    [ "$ma" -gt "$IIN_CAP_MA" ] && ma=$IIN_CAP_MA
+    o=$(( IIN_CAP_MW * 1000 / mv )); [ "$ma" -gt "$o" ] && ma=$o
+    ma=$(( ma / 50 * 50 )); [ "$ma" -ge 500 ] || continue
+    echo "$ma $mv"; return 0
+  done
+}
+# input_limit: set IIN_HOST, leave a description in $in
+input_limit() {
+  if [ $(( $(rd $C 0x20) & 0x8000 )) -eq 0 ]; then
+    [ "$(rd $C 0x3f)" = $IIN_IDLE ] || wr 0x3f $IIN_IDLE
+    in="input 500 mA, no adapter"; return 0
+  fi
+  set -- $(pd_limit)
+  if [ $# -ne 2 ]; then in="input limit unchanged, no PD contract"; return 0; fi
+  reg=$(printf '0x%02x00' $(( ($1 - 50) / 50 )))
+  [ "$(rd $C 0x3f)" = "$reg" ] || wr 0x3f "$reg"
+  in="input $1 mA at $2 mV"
+}
+
 pass() {
   st=$(( $(rd $G 0x16) )); t=$(( $(rd $G 0x08) )); vb=$(( $(rd $G 0x09) ))
   ri=$(( $(rd $G 0x14) )); rv=$(( $(rd $G 0x15) ))
   tc=$(( (t - 2732) / 10 ))
+  input_limit
   why=
   [ $(( st & 0x20 )) -ne 0 ] && why="fully charged"
   [ "$tc" -lt 0 ] || [ "$tc" -gt 45 ] && why="temperature $tc C"
   [ "$ri" -eq 0 ] || [ "$ri" -eq 65535 ] && why="${why:-gauge requests ${ri} mA}"
   [ "$rv" -lt 8000 ] || [ "$rv" -gt 8900 ] && why="${why:-gauge requests ${rv} mV}"
   if [ -n "$why" ]; then
-    stop; echo "stop: $why (battery ${vb} mV, status $(printf 0x%04x $st))"; return
+    stop; echo "stop: $why, $in (battery ${vb} mV, status $(printf 0x%04x $st))"; return
   fi
   v=$rv; [ "$v" -gt $VMAX_MV ] && v=$VMAX_MV
   i=$ri; [ "$i" -gt "$CAP_MA" ] && i=$CAP_MA
   vreg=$(( (v / 8) << 3 )); ireg=$(( (i / 64) << 6 ))
   wr 0x15 "$(printf 0x%04x $vreg)"; wr 0x14 "$(printf 0x%04x $ireg)"
-  echo "charge: $(( vreg )) mV, $(( (ireg >> 6) * 64 )) mA (gauge asks ${rv} mV ${ri} mA; battery ${vb} mV, ${tc} C, charger status $(rd $C 0x20))"
+  echo "charge: $(( vreg )) mV, $(( (ireg >> 6) * 64 )) mA, $in (gauge asks ${rv} mV ${ri} mA; battery ${vb} mV, ${tc} C, charger status $(rd $C 0x20))"
 }
 
 case ${1:-loop} in
