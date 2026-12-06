@@ -56,6 +56,7 @@ Order of attack:
 | Wi-Fi | works with Windows firmware (+ pd-mapper) | |
 | Bluetooth | works with a MAC workaround | systemd oneshot `Before=bluetooth.service` running `echo \| btmgmt -i hci0 public-addr <real MAC from Windows ipconfig /all>` |
 | Battery | SBS gauge at `0x0b` on `i2c@890000` (`sbs-battery`, in the default DTB); **charges** with `gbgo-charge.service` relaying the gauge's requests to the BQ25710 charger at `0x09` | See DEBIAN.md "Battery", "Charging" |
+| Suspend | `s2idle` works, woken by the power key or the keyboard. Drain with the default DTB: **2 % per hour**, because the panel stays powered (TLMM 2). With `GBGO_PANEL=1 gbgo-dtb-patch` and `fw_devlink.sync_state=timeout`: 0.3 % per hour (one unit, Debian 7.3.4; untested on mainline) | See SLEEP.md |
 | Camera | Chicony 720p UVC on internal hub port 4, powered by TLMM 13 (gpio-hog in the default DTB) | See DEBIAN.md "Camera" |
 | Audio | **speakers work** (audio DTB is the default; 16-bit stereo on tertiary MI2S; `gbgo-audio-kick` restarts the DSP if the card misses a boot); headphones and mic untested | See DEBIAN.md "Audio" |
 | Video decode | Venus (H.264, VP8, VP9, HEVC, MPEG-2) works in mpv/ffmpeg via V4L2. Firefox (and Brave) decode H.264/VP9 on Venus through VA-API with [snowf14k3/venus-vaapi-driver](https://github.com/snowf14k3/venus-vaapi-driver) plus Knifethrower's zero-copy patches (to be sent upstream; see [linux-arm-adventures#1](https://github.com/xbill9/linux-arm-adventures/issues/1)) | See DEBIAN.md "Video decode" |
