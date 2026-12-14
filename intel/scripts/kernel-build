@@ -6,7 +6,8 @@
 #   --no-install  build only; skip modules_install/install
 #   --reboot      reboot once the install finishes
 #
-# Env: KSRC (default ~/linux), JOBS (default nproc)
+# Env: KSRC (default ~/linux), JOBS (default nproc), KEEP (hand-installed
+# kernels kept after install, default 2; older ones go via kernel-prune)
 #
 # Every build is stamped with a fresh build ID in uname -v
 # ("#<n>-<id> SMP ..."). The install is recorded in
@@ -221,6 +222,8 @@ if (( INSTALL )); then
   else
     install_kernel
     set_grub_default
+    # Keep this build and one before it; the DKMS path skips postinst.d hooks.
+    sudo KEEP="${KEEP:-2}" "$(dirname "$(readlink -f "$0")")/kernel-prune" --update-grub "$release"
   fi
   if ! boot_image_is_this_build; then
     echo "/boot/vmlinuz-$release is not build $KBUILD_BUILD_VERSION" >&2

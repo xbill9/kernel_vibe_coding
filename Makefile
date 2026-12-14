@@ -17,9 +17,10 @@ PUBKIT  ?= $(HOME)/publishing-kit/skills/publishing/scripts
 ARTICLE ?= articles/kernel-agent-loop/devto-kernel-agent-loop.md
 SCRIPTS := intel/scripts/kernel-build intel/scripts/kernel-boot-check \
            intel/scripts/kernel-log-compare \
-           intel/scripts/hw-update
+           intel/scripts/hw-update intel/scripts/kernel-prune
+HOOK    := /etc/kernel/postinst.d/zy-kernel-prune
 
-.PHONY: help install install-scripts feedback loop docs docs-check article
+.PHONY: help install install-scripts install-hook feedback loop docs docs-check article
 
 help:
 	@sed -n 's/^\([a-z-]*\):.*## \(.*\)/  make \1|\2/p' $(MAKEFILE_LIST) | column -t -s '|'
@@ -38,6 +39,10 @@ install-scripts: ## symlink the loop's scripts into ~/bin, so repo edits are liv
 	  fi; \
 	  ln -sfn "$$src" "$$dest"; echo "linked  $$dest -> $$src"; \
 	done
+
+install-hook: ## copy kernel-prune to $(HOOK): every kernel install keeps the newest 2 hand-installed kernels
+	sudo install -m 755 intel/scripts/kernel-prune $(HOOK)
+	@echo "installed $(HOOK)"
 
 feedback: ## after a reboot: confirm the running kernel is the installed build, then read the boot logs
 	intel/scripts/kernel-boot-check

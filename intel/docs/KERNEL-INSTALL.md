@@ -70,6 +70,19 @@ sudo $E update-grub
 
 ---
 
+#### Step 4b — Keep two hand-installed kernels
+
+Every install adds a GRUB entry and about 200MB across `/boot` and `/lib/modules`. On `pika`, 14 kernels had piled up by 2026-12-14.
+
+`scripts/kernel-prune` keeps the newest `KEEP` (default 2) hand-installed kernels, ranked by the time of `/boot/vmlinuz-<rel>`, and always keeps the running kernel and the one just installed. It deletes the rest from `/boot` and `/lib/modules`, removes their DKMS builds, and deletes stray `.old` copies. Kernels owned by a Debian package are left to apt. `kernel-prune -n` prints what it would remove.
+
+- `make install-hook` copies it to `/etc/kernel/postinst.d/zy-kernel-prune`, so it runs on every kernel install, before `zz-update-grub`. It is a copy, not a link: run `make install-hook` again after editing the script.
+- `kernel-build` calls it with `--update-grub` after the install, which covers the DKMS path that skips the hooks.
+
+🟢 Checked on `pika`, 2026-12-14: `run-parts` with the hook and release `7.4.0-rc7-xbill`, plus a fake `7.4.0-rc0-faketest` dated 2020 in `/boot` and `/lib/modules`, removed the fake and kept `rc7` and `rc6-xbill+`. A real `kernel-build` run with it is untested.
+
+---
+
 #### Step 5 — Confirm the booted kernel is the new build
 
 `tainted = 0` says the running kernel is clean. It does not say the running kernel is the one just built. A rebuild of the same release installs over `/boot/vmlinuz-<rel>` and `/lib/modules/<rel>`, and a suspend and resume keeps the old kernel running. On 2026-11-14 the Yoga 9i booted `#15` at 16:49, `#16` was installed at 17:18, and the next morning's checks read `#15`.

@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# kernel-prune — remove hand-installed kernels beyond the newest KEEP.
+#
+# Usage: kernel-prune [-n] [--update-grub] [RELEASE]
+#
+#   -n             dry run: print what would be removed
+#   --update-grub  run update-grub afterwards if anything was removed
+#   RELEASE        a release that is never removed (the one just installed)
+#
+# Env: KEEP  how many hand-installed kernels to keep (default 2)
+#
+# A hand-installed kernel is a /boot/vmlinuz-<rel> that no Debian package owns
+# (no /var/lib/dpkg/info/linux-image-<rel>.list). They are ranked by the
+# vmlinuz's modification time, newest first; a rebuild of the same release
+# counts as new. The running kernel and RELEASE are always kept and count
+# toward KEEP. For each removed release it deletes vmlinuz, initrd.img,
+# System.map and config in /boot, their .old copies, /lib/modules/<rel>, and
+# any DKMS builds for it. The .old copies of kept releases are deleted too.
+# Debian packages are left to apt.
+#
+# Runs as root. Installed as /etc/kernel/postinst.d/zy-kernel-prune by
+# `make install-hook`, so it runs after initramfs-tools and before
+# zz-update-grub on every kernel install; there it gets RELEASE as $1.
+# kernel-build also calls it with --update-grub.
+set -euo pipefail
+
+KEEP=${KEEP:-2}
+DRY=0 GRUB=0 NEW=
+while (( $# )); do
+  case $1 in
+    -h|--help) sed -n '2,/^set /{/^set /d;s/^# \{0,1\}//;p}' "$0"; exit 0 ;;
+    -n) DRY=1 ;;
+    --update-grub) GRUB=1 ;;
+    -*) echo "kernel-prune: unknown option $1" >&2; exit 2 ;;
+    *) [[ -z $NEW ]] && NEW=$1 ;;   # postinst.d also passes the image path
+  esac
+  shift
+done
+[[ $KEEP =~ ^[1-9][0-9]*$ ]] || { echo "kernel-prune: KEEP must be >= 1" >&2; exit 2; }
+if (( !DRY )) && (( EUID != 0 )); then
+  echo "kernel-prune: run as root" >&2; exit 1
+fi
+
+running=$(uname -r)
+say() { echo "kernel-prune: $*"; }
+run() { if (( DRY )); then echo "  would: $*"; else "$@"; fi; }
+
+# Hand-installed releases, newest vmlinuz first.
+mapfile -t rels < <(
+  for f in /boot/vmlinuz-*; do
+    [[ -e $f && $f != *.old ]] || continue
+    r=${f#/boot/vmlinuz-}
+    [[ -e /var/lib/dpkg/info/linux-image-$r.list ]] && continue
+    printf '%s\t%s\n' "$(stat -c %Y "$f")" "$r"
+  done | sort -rn | cut -f2
+)
+
+declare -A keep=()
+keep[$running]=1
+[[ -n $NEW ]] && keep[$NEW]=1
+for r in "${rels[@]}"; do
+  (( ${#keep[@]} >= KEEP )) && break
+  keep[$r]=1
+done
+
+removed=0
+for r in "${rels[@]}"; do
+  for f in /boot/{vmlinuz,System.map,config,initrd.img}-"$r".old; do
+    [[ -e $f ]] && run rm -f "$f"
+  done
+  [[ -n ${keep[$r]:-} ]] && continue
+  say "removing $r"
+  if command -v dkms >/dev/null; then
+    dkms status -k "$r" 2>/dev/null |
+      sed -n 's|^\([^/,: ]\{1,\}/[^,: ]\{1,\}\)[,:].*|\1|p' | sort -u |
+      while read -r m; do run dkms remove "$m" -k "$r" || true; done
+  fi
+  run rm -f /boot/{vmlinuz,initrd.img,System.map,config}-"$r"
+  run rm -rf "/lib/modules/$r"
+  removed=$((removed + 1))
+done
+
+say "kept ${!keep[*]}; removed $removed"
+if (( GRUB && removed && !DRY )); then
+  update-grub
+fi
