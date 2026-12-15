@@ -57,6 +57,20 @@
 #     device connected at boot). The firmware leaves TLMM 0/1 on the qup01
 #     function with pull-ups; no Linux node claims them. Only the bus is
 #     enabled, with no child node, for i2c-dev access.
+# 11. panel power and backlight enable (opt-in, GBGO_PANEL=1; needs the
+#     backlight of fix 4): the firmware leaves TLMM 2 and TLMM 72 driven high
+#     and no node claims them. Found 2026-12-06 (Ugcyc's unit, Debian 7.3.4)
+#     by pulling each low with gpioset and reading the SBS gauge
+#     (scripts/gbgo-gpio-probe): TLMM 2 low = panel electronics off (-86 mA at
+#     the battery with the backlight at 0), TLMM 72 low = backlight driver off
+#     (-120 mA at 72 %, nothing at 0 %). Without them the panel stays powered
+#     through suspend and the backlight stays lit behind a blanked screen.
+#     Adds a fixed regulator on TLMM 2 (regulator-boot-on; the 3.3 V and the
+#     name lcm_3p3 are borrowed from the Aspire 1, not measured) as the
+#     panel's power-supply, enable-gpios = TLMM 72 on the backlight, and links
+#     the backlight to the panel so DPMS off switches it off. That link is
+#     what fix 4 avoided: with it a backlight that fails to probe holds back
+#     the panel, which is why this is opt-in. Not from ACPI. See SLEEP.md.
 set -e
 IN=$1; OUT=$2
 [ -f "$IN" ] && [ -n "$OUT" ] || { sed -n '2,3p' "$0"; exit 1; }
@@ -74,7 +88,12 @@ BL=${GBGO_BACKLIGHT:-1}
 LED=${GBGO_LED:-0}
 RTC=${GBGO_RTC:-0}
 I2C2=${GBGO_I2C2:-1}
-awk -v t="$TLMM" -v lpgph="$LPGPH" -v bl="$BL" -v led="$LED" -v birq="$BIRQ" -v rtc="$RTC" -v i2c2="$I2C2" '
+PANEL=${GBGO_PANEL:-0}
+[ "$PANEL" != 1 ] || [ "$BL" = 1 ] || { echo "GBGO_PANEL=1 needs the backlight (GBGO_BACKLIGHT=1)" >&2; exit 1; }
+# two more unused phandles: the backlight node and the panel regulator (fix 11)
+BLPH=$(printf '0x%x' $(( LPGPH + 1 )))
+REGPH=$(printf '0x%x' $(( LPGPH + 2 )))
+awk -v t="$TLMM" -v lpgph="$LPGPH" -v bl="$BL" -v led="$LED" -v birq="$BIRQ" -v rtc="$RTC" -v i2c2="$I2C2" -v panel="$PANEL" -v blph="$BLPH" -v regph="$REGPH" '
   # 3. lid switch: a new top-level node, just before the root node closes
   #    (dtc wants a node'"'"'s properties before its subnodes)
   /^\};$/ && !lid { lid=1
@@ -93,6 +112,24 @@ awk -v t="$TLMM" -v lpgph="$LPGPH" -v bl="$BL" -v led="$LED" -v birq="$BIRQ" -v 
       print "\tbacklight {"
       print "\t\tcompatible = \"pwm-backlight\";"
       print "\t\tpwms = <" lpgph " 0x03 0x27100>;"
+      if (panel == 1) {
+        print "\t\tenable-gpios = <" t " 0x48 0x00>;"
+        print "\t\tphandle = <" blph ">;"
+      }
+      print "\t};"
+    }
+    # 11. panel power: a fixed regulator on TLMM 2
+    if (panel == 1) {
+      print ""
+      print "\tpanel-regulator {"
+      print "\t\tcompatible = \"regulator-fixed\";"
+      print "\t\tregulator-name = \"lcm_3p3\";"
+      print "\t\tregulator-min-microvolt = <0x325aa0>;"
+      print "\t\tregulator-max-microvolt = <0x325aa0>;"
+      print "\t\tgpio = <" t " 0x02 0x00>;"
+      print "\t\tenable-active-high;"
+      print "\t\tregulator-boot-on;"
+      print "\t\tphandle = <" regph ">;"
       print "\t};"
     }
     print; next }
@@ -124,6 +161,11 @@ awk -v t="$TLMM" -v lpgph="$LPGPH" -v bl="$BL" -v led="$LED" -v birq="$BIRQ" -v 
   bat && /^\t*\};$/ { ind=$0; sub(/\};$/, "", ind)
     print ind "\tbattery@b {"; print ind "\t\tcompatible = \"sbs,sbs-battery\";"; print ind "\t\treg = <0x0b>;"; print ind "\t};"
     bat=0 }
+  # 11. panel: its supply and its backlight, right after the node opens
+  /^\t*aux-bus \{$/ {aux=1}
+  panel == 1 && aux && /^\t*panel \{$/ { ind=$0; sub(/[^\t].*$/, "", ind)
+    print; print ind "\tpower-supply = <" regph ">;"; print ind "\tbacklight = <" blph ">;"
+    aux=0; next }
   # 5. display bridge: no IRQ
   /bridge@2c \{/ {br=1}
   br && /^\t*interrupt-parent = </ { next }
@@ -152,7 +194,8 @@ diff -u "$T/in.dts" "$T/out.dts" || true
 # plus +15 for the charge LED nodes with GBGO_LED=1 (and +1 -1 lpg status if the
 # backlight is off),
 # plus +2 -1 for the RTC (status, qcom,uefi-rtc-info) with GBGO_RTC=1,
-# plus +1 -1 for the bus status unless GBGO_I2C2=0
+# plus +1 -1 for the bus status unless GBGO_I2C2=0,
+# plus +15 for the panel supply with GBGO_PANEL=1 (11 regulator, 2 backlight, 2 panel)
 add=$(diff "$T/in.dts" "$T/out.dts" | grep -c '^>' || true)
 del=$(diff "$T/in.dts" "$T/out.dts" | grep -c '^<' || true)
 want_add=25; want_del=7; [ "$BL" = 1 ] && want_add=32 && want_del=8
@@ -162,6 +205,7 @@ if [ "$LED" = 1 ]; then
 fi
 [ "$RTC" = 1 ] && want_add=$((want_add + 2)) && want_del=$((want_del + 1))
 [ "$I2C2" = 1 ] && want_add=$((want_add + 1)) && want_del=$((want_del + 1))
+[ "$PANEL" = 1 ] && want_add=$((want_add + 15))
 [ "$add" = "$want_add" ] && [ "$del" = "$want_del" ] || { echo "unexpected diff: +$add -$del (want +$want_add -$want_del)" >&2; exit 1; }
 dtc -q -I dts -O dtb -o "$OUT" "$T/out.dts"
 echo "wrote $OUT"

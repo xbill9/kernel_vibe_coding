@@ -1,0 +1,72 @@
+#!/bin/sh
+# Galaxy Book Go: what does a pin the firmware left switched on actually power?
+#   gbgo-gpio-probe <pin> [<pin>...]     TLMM pin numbers
+#   gbgo-gpio-probe -l                   list the candidates
+# For each pin: the battery current before, with the pin pulled low for
+# GBGO_PROBE_HOLD seconds (default 10), and after it is high again, plus the
+# kernel lines logged meanwhile. A clear drop marks a rail that stays powered
+# when nothing uses it (this is how TLMM 2 = panel power and TLMM 72 =
+# backlight enable were found, see SLEEP.md).
+# Only pins that are plain outputs driven high ("out high func0" in
+# /sys/kernel/debug/gpio) and that no driver holds are touched; each one is
+# put back high afterwards. Candidates are what -l prints.
+# Run as root, on battery, with the system idle and the screen blanked and the
+# backlight at 0 (the backlight alone is 100 mA and more, and hides the rest).
+# The gauge moves by about +-10 mA by itself; trust nothing smaller.
+# Needs libgpiod 2 (gpioset -t), debugfs and the SBS gauge of the default DTB.
+# Known pins, skipped unless GBGO_PROBE_SKIP is set to something else:
+#   8   USB hub and camera: both disconnect and stay gone until a reboot
+#   13  camera power (a gpio-hog in the default DTB)
+#   67  PS8743 enable (held by gbgo-usbc-power)
+set -e
+HOLD=${GBGO_PROBE_HOLD:-10}
+SKIP=${GBGO_PROBE_SKIP-8 13 67}
+DBG=/sys/kernel/debug
+case ${1:--h} in -h|--help) awk 'NR > 1 && /^#/ { print; next } NR > 1 { exit }' "$0"; exit 0;; esac
+[ -r $DBG/gpio ] || mount -t debugfs none $DBG
+CHIP=$(gpiodetect | awk '/3500000\.pinctrl/ { print $1; exit }')
+[ -n "$CHIP" ] || { echo "TLMM gpiochip not found" >&2; exit 1; }
+BAT=$(ls -d /sys/class/power_supply/sbs-*-000b 2>/dev/null | head -n 1)
+[ -n "$BAT" ] || { echo "SBS gauge not found" >&2; exit 1; }
+
+# the TLMM lines of debugfs: " gpio2   : out high func0 16mA pull up"
+tlmm() { awk '/3500000\.pinctrl/ { f = 1; next } f && /^$/ { exit } f' $DBG/gpio; }
+state() { tlmm | grep -E "^ gpio$1 +:" || true; }
+held() { gpioinfo -c "$CHIP" "$1" | grep -q consumer; }
+# ma <seconds>: mean discharge current in mA, one sample a second
+ma() {
+  n=$1; s=0; i=0
+  while [ "$i" -lt "$n" ]; do
+    s=$(( s - $(cat "$BAT/current_now") / 1000 )); i=$(( i + 1 )); sleep 1
+  done
+  echo $(( s / n ))
+}
+high() { case $(state "$1") in *"out high"*) return 0;; esac; return 1; }
+# gpioset drives the first value, toggles after each period, and exits at 0:
+# "-t 200ms,0 pin=0" leaves the pin high
+restore() { high "$1" || gpioset -c "$CHIP" -t 200ms,0 "$1=0"; }
+
+if [ "$1" = -l ]; then
+  tlmm | grep "out high func0" | while read -r g colon rest; do
+    p=${g#gpio}
+    if held "$p"; then echo "gpio$p  in use: $(gpioinfo -c "$CHIP" "$p" | sed 's/.*consumer=//')"; else echo "gpio$p  free ($rest)"; fi
+  done
+  exit 0
+fi
+[ "$(cat "$BAT/status")" = Discharging ] || echo "warning: not on battery, the current readings will not mean much" >&2
+for p in "$@"; do
+  st=$(state "$p")
+  case " $SKIP " in *" $p "*) echo "gpio$p: skipped (GBGO_PROBE_SKIP)"; continue;; esac
+  case $st in *"out high func0"*) ;; *) echo "gpio$p: skipped, not a plain output driven high (${st:-no such pin})"; continue;; esac
+  if held "$p"; then echo "gpio$p: skipped, in use"; continue; fi
+  trap 'restore "$p"; exit 1' INT TERM
+  t0=$(date +%s)
+  a=$(ma 6)
+  gpioset -c "$CHIP" -t "${HOLD}s,0" "$p=0" &
+  sleep 2; l=$(ma $(( HOLD - 3 ))); wait
+  restore "$p"
+  sleep 2; b=$(ma 6)
+  trap - INT TERM
+  echo "gpio$p: $a mA before, $l mA low, $b mA after: change $(( l - (a + b) / 2 )) mA; now$(state "$p")"
+  journalctl -k --since "@$t0" -o cat --no-pager | grep -v '^-- ' | sed 's/^/    kernel: /' | head -n 10
+done
