@@ -12,6 +12,7 @@ One entry per problem found in the kernel loop, open or fixed: what broke, why, 
 
 | # | Status | Machine | Problem | Fix |
 |---|---|---|---|---|
+| F32 | 🟢 | yogagpu | `make install` stops with `sudo: ./kernel-prune: command not found` after the kernel is copied to `/boot`, before the install record | `f7c25e6` |
 | F31 | ❌ | samsunggo (Galaxy Book Go) | `make loop` exit 1 on rc5 `#16`: six "new" error lines, five of them on earlier kernels as well; `msm-mdss` `failed to parse clocks, ret=-517` is a probe deferral | none yet |
 | F30 | 🟢 | debian (Yoga 6 13ABR8) | inxi: AMD Audio Coprocessor `driver: N/A`; internal mic clips at default gain | no driver needed (firmware `_WOV` = 0); mic source set to 50% |
 | F29 | 🟢 | gpu (RTX 3050 desktop) | `make install` stops: `CONFIG_BT_HIDP is off after olddefconfig` on a machine with no Bluetooth | `kernel-build` requires `BT_HIDP` only when `CONFIG_BT` is on |
@@ -60,6 +61,15 @@ Take the next number and add it to the top of the index and as a section below. 
 ```
 
 ---
+
+### F32 — `make install` cannot find `kernel-prune`
+
+- Status: 🟢
+- Machine / kernel: yogagpu, building 7.4.0-rc7-yoga-ai+ (`v7.4-rc7-14-g741be8d29b7e`) while running 7.4.0-rc6-yoga-ai+ `#27-b1b5a117`
+- Symptom: `sudo: ./kernel-prune: command not found`, then `make: *** [Makefile:29: install] Error 1`. The modules, kernel, initrd and GRUB default were already in place; `~/.local/state/kernel-build/installed` still named the previous build.
+- Cause: `kernel-build` found `kernel-prune` with `$(dirname "$(readlink -f "$0")")` after `cd "$KSRC"`. `make install` runs it as the relative `intel/scripts/kernel-build`, which does not exist under `~/linux`, so `readlink -f` printed nothing and the path became `./kernel-prune`. Running `~/bin/kernel-build` directly gives an absolute `$0` and was not affected.
+- Fix: `f7c25e6`: `SCRIPT_DIR` is resolved before the `cd`.
+- Checked: 2026-12-15, `kernel-prune -n 7.4.0-rc7-yoga-ai+` first listed 4 releases to remove, keeping the running `7.4.0-rc6-yoga-ai+` and `7.4.0-rc7-yoga-ai+`. `make install NOPULL=1` then exited 0: `kernel-prune: kept 7.4.0-rc6-yoga-ai+ 7.4.0-rc7-yoga-ai+; removed 4`, `installed 7.4.0-rc7-yoga-ai+, build 30-c704cd7a`. `/boot` holds those two plus Debian 7.3.7 and 7.3.8, and `dkms status` lists nvidia for the same four.
 
 ### F31 — Galaxy Book Go `make loop` flags six error lines on rc5 `#16`
 
