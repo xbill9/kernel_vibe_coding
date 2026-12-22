@@ -12,6 +12,8 @@ kernel-build --no-install      # pull, olddefconfig, make -j$(nproc)
 
 A fresh tree starts from `/boot/config-$(uname -r)`, with Debian's signing keys blanked and `LOCALVERSION=-mainline`. The working config has `CONFIG_RUST=y` and `CONFIG_DEBUG_INFO_BTF=y`.
 
+`kernel-build` sets `CONFIG_RUST=y` whenever `make rustavailable` passes, and otherwise prints the reason and builds without Rust. The toolchain is `rustc` from rustup plus `rustup component add rust-src` and `sudo apt install bindgen`.
+
 ---
 
 #### Step 2 — Install with stripped modules

@@ -77,6 +77,21 @@ for opt in "${REQUIRED_MODULES[@]}"; do
   fi
 done
 
+# Rust support, wherever the toolchain is present: rustc, its rust-src component
+# and bindgen (rustup component add rust-src; apt install bindgen). Kconfig drops
+# CONFIG_RUST without an error when one is missing, so say which one it is.
+if rust_check=$(make -s rustavailable 2>&1); then
+  scripts/config --enable RUST
+  make olddefconfig
+  if [[ $(scripts/config --state RUST) != y ]]; then
+    echo "CONFIG_RUST is off after olddefconfig; see 'config RUST' in init/Kconfig for its dependencies" >&2
+    exit 1
+  fi
+else
+  echo "warning: building without Rust; 'make rustavailable' says:" >&2
+  echo "$rust_check" >&2
+fi
+
 # Build ID: the kernel's own build counter plus 8 random hex digits, so two
 # builds of the same commit and release still differ in uname -v. A new ID
 # changes init/version.o, which forces vmlinux to relink.
