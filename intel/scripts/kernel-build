@@ -64,7 +64,10 @@ make olddefconfig
 # Bluetooth mice and keyboards, and is required only when CONFIG_BT is on:
 # a machine without Bluetooth (gpu) builds with BT off. A built-in (=y) value
 # is kept.
-REQUIRED_MODULES=(UHID)
+# USB tethering is dropped the same way when no phone is plugged in: USB_IPHETH
+# is the iPhone driver, USB_NET_RNDIS_HOST covers Android phones that tether over
+# RNDIS. USB_NET_DRIVERS and USB_USBNET are the options those two depend on.
+REQUIRED_MODULES=(UHID USB_NET_DRIVERS USB_USBNET USB_IPHETH USB_NET_RNDIS_HOST)
 [[ $(scripts/config --state BT) =~ ^[ym]$ ]] && REQUIRED_MODULES+=(BT_HIDP)
 for opt in "${REQUIRED_MODULES[@]}"; do
   [[ $(scripts/config --state "$opt") == y ]] || scripts/config --module "$opt"
@@ -72,7 +75,7 @@ done
 make olddefconfig
 for opt in "${REQUIRED_MODULES[@]}"; do
   if [[ ! $(scripts/config --state "$opt") =~ ^[ym]$ ]]; then
-    echo "CONFIG_$opt is off after olddefconfig; a dependency (CONFIG_BT?) is missing" >&2
+    echo "CONFIG_$opt is off after olddefconfig; a dependency (CONFIG_BT? CONFIG_USB?) is missing" >&2
     exit 1
   fi
 done
