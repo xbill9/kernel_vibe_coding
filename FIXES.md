@@ -12,6 +12,7 @@ One entry per problem found in the kernel loop, open or fixed: what broke, why, 
 
 | # | Status | Machine | Problem | Fix |
 |---|---|---|---|---|
+| F35 | ❌ | yoga9i | `NetworkManager-wait-online.service` failed: Wi-Fi association keeps timing out on a hotel network | none yet |
 | F34 | ❌ | pika (Samsung 730QFG) | `make loop` new line `iwlwifi 0000:00:14.3: Not associated and the session protection is over already...` | none: the access point rejects association during a channel switch |
 | F33 | 🟢 | pika (Samsung 730QFG) | iPhone USB tethering: phone pairs, no network interface; `cdc_ncm ... bind() failure` | `kernel-build` forces `USB_IPHETH=m`, `USB_NET_CDC_NCM=m`, `USB_NET_RNDIS_HOST=m` |
 | F32 | 🟢 | yogagpu | `make install` stops with `sudo: ./kernel-prune: command not found` after the kernel is copied to `/boot`, before the install record | `f7c25e6` |
@@ -63,6 +64,15 @@ Take the next number and add it to the top of the index and as a section below. 
 ```
 
 ---
+
+### F35 — `NetworkManager-wait-online` fails: Wi-Fi association times out
+
+- Status: ❌ open; kernel or access point not yet decided
+- Machine / kernel: yoga9i (Intel Wi-Fi `0000:00:14.3`), 7.4.0-mainline+ `#42-96f18294` (`v7.4-20045-ga79543c10b20`, boot 0, 2026-12-25), on a hotel guest network
+- Symptom: `make feedback` shows `systemctl is-system-running` → `degraded` and `● NetworkManager-wait-online.service loaded failed failed`. The unit (`nm-online -s -q`) starts at 08:55:46 and fails at 08:56:46. In those 60 s NetworkManager logs `Activation: (wifi) association took too long, failing activation` twice (08:56:14, 08:56:43, reason `supplicant-timeout`). At 09:37 Wi-Fi is still `connecting (configuring)` with no IPv4 address; the USB Ethernet tether is connected.
+- Cause: unknown. The kernel authenticates with the access point and then the association times out: in boot 0, 47 `association with … timed out` (all three tries), 2 `associated`. The same network on `#41-991180b1` (boot -1, 2026-12-24 18:31 to 2026-12-25 08:55, about 14 h): 50 timeouts and 11 `associated`, the first 23 s after boot, and `NetworkManager-wait-online` succeeded. The failure rate is much higher on `#42`, but it is one boot each on a shared hotel access point at different times of day, so the access point is as likely as the kernel (untested). The commit `#41` was built from is not recorded, so the iwlwifi and mac80211 changes between the two builds are unchecked.
+- Fix: none
+- Checked: 2026-12-25, `journalctl -k -b N | grep -c` for `association with .* timed out` and `: associated$`: boot 0 → 48 / 2, boot -1 → 50 / 11; `journalctl -b N -u NetworkManager-wait-online | grep -c "Failed with result"`: boot 0 → 1, boots -1 to -5 → 0.
 
 ### F34 — iwlwifi "session protection is over" line on the hotel network
 
