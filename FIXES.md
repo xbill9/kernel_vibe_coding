@@ -12,7 +12,7 @@ One entry per problem found in the kernel loop, open or fixed: what broke, why, 
 
 | # | Status | Machine | Problem | Fix |
 |---|---|---|---|---|
-| F33 | ⚠️ | pika (Samsung 730QFG) | iPhone USB tethering: phone pairs, no network interface; `cdc_ncm ... bind() failure` | `kernel-build` forces `USB_IPHETH=m`, `USB_NET_RNDIS_HOST=m` |
+| F33 | ⚠️ | pika (Samsung 730QFG) | iPhone USB tethering: phone pairs, no network interface; `cdc_ncm ... bind() failure` | `kernel-build` forces `USB_IPHETH=m`, `USB_NET_CDC_NCM=m`, `USB_NET_RNDIS_HOST=m` |
 | F32 | 🟢 | yogagpu | `make install` stops with `sudo: ./kernel-prune: command not found` after the kernel is copied to `/boot`, before the install record | `f7c25e6` |
 | F31 | ❌ | samsunggo (Galaxy Book Go) | `make loop` exit 1 on rc5 `#16`: six "new" error lines, five of them on earlier kernels as well; `msm-mdss` `failed to parse clocks, ret=-517` is a probe deferral | none yet |
 | F30 | 🟢 | debian (Yoga 6 13ABR8) | inxi: AMD Audio Coprocessor `driver: N/A`; internal mic clips at default gain | no driver needed (firmware `_WOV` = 0); mic source set to 50% |
@@ -69,8 +69,9 @@ Take the next number and add it to the top of the index and as a section below. 
 - Machine / kernel: pika, 7.4.0-xbill+ `#43-646c8611`
 - Symptom: `cdc_ncm 2-1:4.2: CDC Union missing and no IAD found`, `cdc_ncm 2-1:4.2: bind() failure`. The phone is paired (`idevicepair validate` succeeds) and no `enx*` interface appears.
 - Cause: `.config` had `# CONFIG_USB_IPHETH is not set`, so the iPhone tethering driver was not built. `# CONFIG_USB_NET_RNDIS_HOST is not set` leaves out Android phones that tether over RNDIS in the same way.
-- Fix: `kernel-build` sets `USB_NET_DRIVERS`, `USB_USBNET`, `USB_IPHETH` and `USB_NET_RNDIS_HOST` to `m` (keeps `y`) and exits 1 if any is still off after `olddefconfig`. On pika `ipheth` was built from the same tree and installed under `kernel/drivers/net/usb`, with no reboot.
+- Fix: `kernel-build` sets `USB_NET_DRIVERS`, `USB_USBNET`, `USB_IPHETH`, `USB_NET_CDC_NCM` and `USB_NET_RNDIS_HOST` to `m` (keeps `y`) and exits 1 if any is still off after `olddefconfig`. On pika `ipheth` was built from the same tree and installed under `kernel/drivers/net/usb`, with no reboot.
 - Checked: 2026-12-24, pika: `ipheth 2-1:4.2: Apple iPhone USB Ethernet device attached`, DHCP lease on the USB interface, 5 of 5 pings and a 20 MB download over it. The option block run on three copies of the config (as running, `USB_NET_DRIVERS` off, `USB_USBNET` off) exits 0 with all of them `=m`.
+- Update 2026-12-24, yoga9i, 7.4.0-mainline+: a Pixel 9a tethers over CDC NCM (`cdc_ncm`, interface `enx2287e97e0218`, DHCP lease), so `USB_NET_CDC_NCM` is required too. The option block run on a copy of the config with `USB_NET_CDC_NCM`, `USB_NET_RNDIS_HOST` and `USB_IPHETH` off turns all three back to `=m`. RNDIS still not tried with a phone.
 
 ### F32 — `make install` cannot find `kernel-prune`
 
