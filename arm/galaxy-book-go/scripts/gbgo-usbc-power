@@ -17,6 +17,8 @@
 #   CP switch state     reg 0x0010 <- 03 92, read 4 bytes at 0x0014 (byte 1 = consumer)
 #   consumer switch on  reg 0x0010 <- 03 91 00 01 00 02
 #   clear PD interrupt  reg 0x0010 <- 01;  MUIC: read INT1/INT2 (0x03/0x04)
+# Order after a replug: consumer switch on at 5 V first, then the higher PDO
+# (a Dell WD19S dock resets the port if the switch closes onto 15 V).
 # Devices: the laptop supplies 5 V through a PMIC GPIO per port (EmuEC
 # Set_Source_out5V, GPIO functions 5/0xd = ACPI PM01 132/134 = PM6150 GPIO5/GPIO7;
 # port 1 confirmed by switching it off/on under a USB stick). The firmware only
@@ -34,12 +36,41 @@
 # chip is off and a hot-plugged USB 3 device runs at 480 Mb/s (2026-11-27).
 # mux() raises the pin and writes the firmware's values (read from the chip in
 # a boot with a device attached). Without the bus in the DTB it does nothing.
+# The chip also turns the lanes for a flipped plug and puts video on them
+# (2026-12-11, Dell WD19S dock; mode values from EmuEC.sys, function 0x140008f90):
+#   mode register 0x00   0xba USB 3   0xfb 2 video lanes + USB 3   0xeb 4 video lanes
+#                        each | 0x04 when the plug is flipped
+#   plug orientation     TLMM GPIO 62 (EmuEC GPIO function 9): high = normal, low = flipped
+# With 0xba and a flipped plug the dock ran at 480 Mb/s without its Ethernet;
+# 0xbe brought both up at once.
+# DisplayPort alternate mode (right port only; the left one has no video lines).
+# The S2MM005 discovers the partner by itself and then waits. dp() moves it on
+# (commands as in Samsung's ccic_alternate.c):
+#   partner's answers    reg 0x0560 Discover Modes, 0x0580 Enter Mode, 0x0600 DP status,
+#                        0x0620 DP configure, 0x05c0 attention: 4 bytes PD header, then
+#                        the VDM header (byte 4 = 0x43/0x44/0x50/0x51 for an ACK, 0x06
+#                        attention; byte 6..7 SVID, 0xff01 = DisplayPort), data from byte 8
+#                        (modes: byte 9/10 pin assignments; status and attention: byte 8
+#                        bits 1:0 connected, bit 7 HPD)
+#   VDM flags            reg 0x0044 (byte 0 bit 3 modes, bit 4 entered, bit 6 attention;
+#                        byte 2 bit 0 status, bit 1 configured): pending events only. The
+#                        boot firmware runs the whole chain itself when a monitor is
+#                        attached at power-on and leaves them cleared, so dp() goes by the
+#                        answers.
+#   enter mode           reg 0x0010 <- 03 32 ("discovery handled"); the chip enters the
+#                        mode and fetches the DP status
+#   configure            reg 0x0010 <- 03 30 <pin>  (0x08 = D: 2 lanes + USB 3, 0x04 = C: 4 lanes)
+# D is taken whenever the partner offers it: USB 3 keeps working and the SoC's
+# PHY stays in its combined mode. After the configure the partner reports HPD
+# and the S2MM005 itself raises TLMM GPIO 117 (the SoC's DP hot-plug pin; never
+# request that line here, it would take it away from the DP controller).
+# Pin assignment C is written from the same sources but not tested.
 #   gbgo-usbc-power          loop (the service)
 #   gbgo-usbc-power once     one pass, verbose
 PD=0x33
 MUIC=0x14
 MUX=0x10
-MUX_MODE=0xba
+FLIP_LINE=62
 # The sink capabilities list up to 20 V. Windows (EmuEC) takes the most power
 # among PDOs below 15.001 V, i.e. up to 15 V (the boot firmware picks 12 V).
 CAP_MV=15000
@@ -109,19 +140,86 @@ src5v() {
 	log "PM6150 GPIO$((line + 1)) (5 V out) -> $want"
 }
 
-# PS8743 on: TLMM 67 high, then the firmware's register values (mode last)
+# DisplayPort alternate mode on the right port. Sets ATT1 (something attached)
+# and DPMODE (usb | dp2 | dp4) for mux(); one step per pass.
+dp_tries=0; dp_hpd=; dp_pend=; att1_last=0; dp_last=usb
+dp() {
+	b=$1; ATT1=$att1_last; DPMODE=$dp_last
+	set -- $(rd "$b" 0x0020 4); [ $# -eq 4 ] || set -- $(rd "$b" 0x0020 4)
+	[ $# -eq 4 ] || return 0		# no answer: keep what the last pass saw
+	if [ $(( $4 & 1 )) -eq 0 ]; then
+		ATT1=0; DPMODE=usb; att1_last=0; dp_last=usb; dp_tries=0; dp_hpd=; dp_pend=
+		return 0
+	fi
+	ATT1=1; att1_last=1
+	# The partner's answers, not the flags in 0x0044, say how far it is: the
+	# firmware works through the whole chain at boot and clears the flags.
+	set -- $(rd "$b" 0x0560 12); [ $# -eq 12 ] || return 0
+	# no Discover Modes answer for the DisplayPort SVID: nothing to do
+	if [ $(( $5 )) -ne 67 ] || [ $(( $7 )) -ne 1 ] || [ $(( $8 )) -ne 255 ]; then DPMODE=usb; dp_last=usb; return 0; fi
+	pins=$(( ${10} | ${11} ))
+	if [ $((pins & 8)) -ne 0 ]; then pin=0x08; m=dp2; pn="D (2 video lanes + USB 3)"
+	elif [ $((pins & 4)) -ne 0 ]; then pin=0x04; m=dp4; pn="C (4 video lanes)"
+	else
+		[ "$V" = once ] && log "i2c-$b: DisplayPort partner offers neither pin assignment C nor D (pins $pins)"
+		DPMODE=usb; dp_last=usb; return 0
+	fi
+	set -- $(rd "$b" 0x0620 8); [ $# -eq 8 ] || return 0
+	if [ $(( $5 )) -eq 81 ] && [ $(( $7 )) -eq 1 ] && [ $(( $8 )) -eq 255 ]; then
+		# configured: the switch chip follows, and the partner's HPD is only logged
+		DPMODE=$m; dp_last=$m; dp_tries=0
+		set -- $(rd "$b" 0x05c0 12)
+		{ [ $# -eq 12 ] && [ $(( $5 )) -eq 6 ]; } || set -- $(rd "$b" 0x0600 12)
+		[ $# -eq 12 ] || return 0
+		h=$(( ($9 >> 7) & 1 ))
+		if [ "$h" != "$dp_hpd" ]; then
+			dp_hpd=$h
+			[ "$h" = 1 ] && log "i2c-$b: DisplayPort, pin assignment $pn: monitor connected (HPD high)" || log "i2c-$b: DisplayPort, pin assignment $pn: no monitor (HPD low)"
+		elif [ "$V" = once ]; then log "i2c-$b: DisplayPort mode, pin assignment $pn, HPD $h"; fi
+		return 0
+	fi
+	# configure sent, answer not in yet: the switch chip stays as set for it
+	DPMODE=${dp_pend:-usb}; dp_last=$DPMODE
+	[ "$dp_tries" -lt 6 ] || { [ "$V" = once ] && log "i2c-$b: DisplayPort partner did not follow, given up until the next plug-in"; return 0; }
+	set -- $(rd "$b" 0x0600 12); [ $# -eq 12 ] || return 0
+	if [ $(( $5 )) -eq 80 ] && [ $(( $7 )) -eq 1 ] && [ $(( $8 )) -eq 255 ]; then
+		if [ $(( $9 & 3 )) -ne 0 ]; then
+			log "i2c-$b: DisplayPort: configuring pin assignment $pn"
+			# Switch chip first: the partner's HPD follows the configure within a
+			# second (0.35 s seen), the S2MM005 passes it on to the SoC, and the DP
+			# controller reads the monitor and trains the link as soon as it sees it.
+			dp_pend=$m; DPMODE=$m; dp_last=$m; mux
+			cmd "$b" 0x03 0x30 "$pin"
+			dp_tries=$((dp_tries + 1))
+		elif [ "$V" = once ]; then log "i2c-$b: DisplayPort mode entered, partner reports nothing connected"; fi
+		return 0
+	fi
+	set -- $(rd "$b" 0x0580 8); [ $# -eq 8 ] || return 0
+	# entered, DP status not in yet: wait for it
+	[ $(( $5 )) -eq 68 ] && return 0
+	log "i2c-$b: DisplayPort partner found, entering DisplayPort mode"
+	cmd "$b" 0x03 0x32
+	dp_tries=$((dp_tries + 1))
+}
+
+# PS8743 on: TLMM 67 high, then the firmware's register values (mode last).
+# Mode from dp() and the plug orientation; with the port empty, plain USB 3.
 mux() {
 	[ -n "$B2" ] && [ -n "$TLMM" ] || return 0
-	[ "$(i2ctransfer -y "$B2" w1@$MUX 0x00 r1 2>/dev/null)" = "$MUX_MODE" ] && return 0
+	case ${DPMODE:-usb} in dp2) want=0xfb; what="2 video lanes + USB 3";; dp4) want=0xeb; what="4 video lanes";; *) want=0xba; what="USB 3";; esac
+	if [ "${ATT1:-0}" = 1 ] && [ "$(gpioget --numeric -c "$TLMM" "$FLIP_LINE" 2>/dev/null)" = 0 ]; then
+		want=$(printf '0x%02x' $((want | 4))); what="$what, plug flipped"
+	fi
+	[ "$(i2ctransfer -y "$B2" w1@$MUX 0x00 r1 2>/dev/null)" = "$want" ] && return 0
 	f=/run/gbgo-usbc-mux
 	if ! { [ -f "$f" ] && kill -0 "$(cat "$f")" 2>/dev/null; }; then
 		gpioset -c "$TLMM" 67=1 & echo $! > "$f"
 		sleep 0.3
 	fi
-	for rv in "0x32 0xa0" "0x35 0x40" "0x3b 0x80" "0x3e 0x40" "0x00 $MUX_MODE"; do
+	for rv in "0x32 0xa0" "0x35 0x40" "0x3b 0x80" "0x3e 0x40" "0x00 $want"; do
 		i2ctransfer -y "$B2" w2@$MUX $rv 2>/dev/null || { log "PS8743: write $rv failed"; return 0; }
 	done
-	log "PS8743 (USB 3 switch, right port): enabled, mode $MUX_MODE"
+	log "PS8743 (switch chip, right port): mode $want ($what)"
 }
 
 port() {
@@ -183,22 +281,33 @@ port() {
 	done
 	set -- $(rd "$b" 0x0244 4); pos=$(( (${4:-0} >> 4) & 7 ))
 	CHG=1; CHG_MV=$(pdo_mv "$(u32 "$pos" $src)")
+	changed=0
+
+	# Close the consumer switch first, at the voltage the port has now (5 V after
+	# a replug), and only then ask for more. The other order, switch closed onto
+	# 15 V, makes a Dell WD19S dock drop the port about 0.15 s later and start
+	# over, every 7 s, taking its USB hub with it (2026-12-11: 93 disconnects in
+	# a minute; with this order it holds 15 V and the hub stays). A plain PD
+	# charger works with either order.
+	# switch status reads 00 00 00 00 when open, 00 01 00 01 with the consumer switch on
+	cmd "$b" 0x03 0x92; set -- $(rd "$b" 0x0014 4); c=$(( ${2:-0} ))
+	if [ "$c" -ne 1 ]; then
+		log "i2c-$b: charger attached (PDO $pos, ${CHG_MV} mV), consumer switch off, turning it on"
+		cmd "$b" 0x03 0x91 0x00 0x01 0x00 0x02
+		ack "$b"
+		sleep 1
+		changed=1
+	fi
 	if [ "$pos" -ne "$best" ]; then
-		log "i2c-$b: charger attached, requesting PDO $best (${bestmv} mV, was PDO $pos)"
+		log "i2c-$b: requesting PDO $best (${bestmv} mV, was PDO $pos)"
 		cmd "$b" 0x03 0x03 "$best"
 		cmd "$b" 0x03 0x02 0x11
 		sleep 2
 		ack "$b"
+		changed=1
 	fi
-
-	# switch status reads 00 00 00 00 when open, 00 01 00 01 with the consumer switch on
-	cmd "$b" 0x03 0x92; set -- $(rd "$b" 0x0014 4); c=$(( ${2:-0} ))
-	if [ "$c" -ne 1 ]; then
-		log "i2c-$b: consumer switch off, turning it on"
-		cmd "$b" 0x03 0x91 0x00 0x01 0x00 0x02
-		ack "$b"
+	if [ "$changed" = 1 ]; then
 		# start charging now instead of at gbgo-charge's next 60 s pass
-		sleep 1
 		[ -x /usr/local/sbin/gbgo-charge ] && /usr/local/sbin/gbgo-charge once
 	elif [ "$V" = once ]; then
 		log "i2c-$b: charger attached, PDO $pos, consumer switch on"
@@ -213,8 +322,8 @@ CHIP=$(gpiodetect | awk '/pmic@0:gpio/{print $1; exit}')
 [ -n "$B0" ] && [ -n "$B1" ] || { echo "USB-C I2C buses not found" >&2; exit 1; }
 B2=$(bus_of 884000.i2c); TLMM=$(gpiodetect | awk '/3500000.pinctrl/{print $1; exit}')
 case $V in
-	once) CHG=0; mux; port "$B0" 4; port "$B1" 6; led_update ;;
+	once) CHG=0; dp "$B1"; mux; port "$B0" 4; port "$B1" 6; led_update ;;
 	loop) trap 'for f in /run/gbgo-usbc-5v-*; do kill "$(cut -d" " -f2 "$f")" 2>/dev/null; rm -f "$f"; done; kill "$(cat /run/gbgo-usbc-mux 2>/dev/null)" 2>/dev/null; rm -f /run/gbgo-usbc-mux; exit 0' TERM INT
-		while :; do CHG=0; CHG_MV=0; mux; port "$B0" 4; port "$B1" 6; led_update; sleep 2; done ;;
+		while :; do CHG=0; CHG_MV=0; dp "$B1"; mux; port "$B0" 4; port "$B1" 6; led_update; sleep 2; done ;;
 	*) sed -n '2,3p' "$0"; exit 1 ;;
 esac

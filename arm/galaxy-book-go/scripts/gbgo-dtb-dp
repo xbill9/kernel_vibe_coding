@@ -1,0 +1,49 @@
+#!/bin/sh
+# Galaxy Book Go: switch on the SoC's DisplayPort output (right USB-C port) in a DTB.
+#   gbgo-dtb-dp <in.dtb> <out.dtb>
+# Run it on the output of gbgo-dtb-patch. Needs fdtget/fdtput (device-tree-compiler).
+# The draft DTB has the DP controller disabled. Three changes, as on sc7180-trogdor
+# (which also uses the controller's own hot-plug detection):
+#   displayport-controller@ae90000   status = "okay", pinctrl-0 = dp-hot-plug-det-state
+#   its port@1 endpoint              data-lanes = <0 1>
+#   pinctrl dp-hot-plug-det-state    bias-disable, and a phandle
+# Why this is enough (measured 2026-12-11, NP340XLA, 7.3.4, Dell WD19S dock; see USB-C.md):
+#   - TLMM 117, the SC7180's dp_hot_plug_det pin, is driven by the right port's S2MM005:
+#     it goes high when the partner reports HPD in DisplayPort mode.
+#   - The PS8743 switch chip turns the lanes for the plug orientation and puts 2 video
+#     lanes + USB 3 on the port (gbgo-usbc-power sets it), so the QMP PHY node needs no
+#     change: without mode-switch/orientation-switch it stays in USB 3 + DP mode.
+# Not described: sound over DisplayPort. Prints the dts diff.
+set -e
+IN=$1; OUT=$2
+[ -f "$IN" ] && [ -n "$OUT" ] || { sed -n '2,4p' "$0"; exit 1; }
+DP=/soc@0/display-subsystem@ae00000/displayport-controller@ae90000
+HPD=/soc@0/pinctrl@3500000/dp-hot-plug-det-state
+T=$(mktemp -d)
+trap 'rm -rf "$T"' EXIT
+cp "$IN" "$T/new.dtb"
+N=$T/new.dtb
+[ "$(fdtget -t s "$N" "$DP" compatible)" = qcom,sc7180-dp ] || { echo "no SC7180 DP controller in $IN" >&2; exit 1; }
+[ "$(fdtget -t s "$N" "$DP" status)" = disabled ] || { echo "the DP controller is not disabled in $IN: nothing to do" >&2; exit 1; }
+[ "$(fdtget -t s "$N" "$HPD" pins)" = gpio117 ] || { echo "dp-hot-plug-det-state is not gpio117" >&2; exit 1; }
+dtc -q -I dtb -O dts -o "$T/in.dts" "$IN"
+if PH=$(fdtget -t u "$N" "$HPD" phandle 2>/dev/null); then :; else
+	# a phandle no node uses yet
+	PH=$(( $(grep -o 'phandle = <0x[0-9a-f]*>' "$T/in.dts" | sed 's/.*<\(0x[0-9a-f]*\)>/\1/' | sort -u | while read -r h; do printf '%d\n' "$h"; done | sort -n | tail -1) + 1 ))
+	fdtput -t u "$N" "$HPD" phandle "$PH"
+fi
+fdtput -t s "$N" "$HPD" bias-disable
+fdtput -t s "$N" "$DP" status okay
+fdtput -t s "$N" "$DP" pinctrl-names default
+fdtput -t u "$N" "$DP" pinctrl-0 "$PH"
+fdtput -t u "$N" "$DP/ports/port@1/endpoint" data-lanes 0 1
+dtc -q -I dtb -O dts -o "$T/out.dts" "$N"
+diff -u "$T/in.dts" "$T/out.dts" || true
+# exactly the expected edits: +6 (bias-disable, phandle, pinctrl-0, pinctrl-names,
+# status, data-lanes) -1 (status)
+add=$(diff "$T/in.dts" "$T/out.dts" | grep -c '^>' || true)
+del=$(diff "$T/in.dts" "$T/out.dts" | grep -c '^<' || true)
+[ "$add" = 6 ] && [ "$del" = 1 ] || { echo "unexpected diff: +$add -$del (want +6 -1)" >&2; exit 1; }
+dtc -q -I dts -O dtb -o /dev/null "$T/out.dts"
+cp "$N" "$OUT"
+echo "wrote $OUT"
